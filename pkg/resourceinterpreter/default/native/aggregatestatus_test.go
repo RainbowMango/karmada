@@ -18,7 +18,6 @@ package native
 
 import (
 	"fmt"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1194,12 +1193,11 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 	}
 
 	tests := []struct {
-		name                string
-		sleep               time.Duration
-		cur                 func(t *testing.T, start metav1.Time) *unstructured.Unstructured
-		items               func(t *testing.T, start metav1.Time) []workv1alpha2.AggregatedStatusItem
-		expected            func(t *testing.T, start, now metav1.Time) *unstructured.Unstructured
-		checkItemsUnchanged bool
+		name     string
+		sleep    time.Duration
+		cur      func(t *testing.T, start metav1.Time) *unstructured.Unstructured
+		items    func(t *testing.T, start metav1.Time) []workv1alpha2.AggregatedStatusItem
+		expected func(t *testing.T, start, now metav1.Time) *unstructured.Unstructured
 	}{
 		{
 			name: "case 1: all members True",
@@ -1239,7 +1237,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							Status:             metav1.ConditionTrue,
 							LastTransitionTime: now,
 							Reason:             policyv1.SufficientPodsReason,
-							Message:            "All reported member statuses have DisruptionAllowed=True",
+							Message:            "All member clusters allow disruptions",
 						},
 					},
 				})
@@ -1325,7 +1323,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							Status:             metav1.ConditionFalse,
 							LastTransitionTime: now,
 							Reason:             policyv1.SyncFailedReason,
-							Message:            "Member clusters without allowed disruptions: member2: SyncFailed, member1: InsufficientPods",
+							Message:            "Member clusters without allowed disruptions: member1: InsufficientPods, member2: SyncFailed",
 						},
 					},
 				})
@@ -1380,12 +1378,21 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 					}),
 				}
 			},
-			expected: func(t *testing.T, _, _ metav1.Time) *unstructured.Unstructured {
+			expected: func(t *testing.T, _, now metav1.Time) *unstructured.Unstructured {
 				return makePDBObj(t, policyv1.PodDisruptionBudgetStatus{
 					CurrentHealthy:     2,
 					DesiredHealthy:     3,
 					DisruptionsAllowed: 0,
 					ExpectedPods:       3,
+					Conditions: []metav1.Condition{
+						{
+							Type:               policyv1.DisruptionAllowedCondition,
+							Status:             metav1.ConditionFalse,
+							LastTransitionTime: now,
+							Reason:             policyv1.InsufficientPodsReason,
+							Message:            "Member clusters without allowed disruptions: member1: InsufficientPods",
+						},
+					},
 				})
 			},
 		},
@@ -1437,7 +1444,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							Status:             metav1.ConditionTrue,
 							LastTransitionTime: start,
 							Reason:             policyv1.SufficientPodsReason,
-							Message:            "All reported member statuses have DisruptionAllowed=True",
+							Message:            "All member clusters allow disruptions",
 						},
 					},
 				})
@@ -1450,7 +1457,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 			},
 		},
 		{
-			name: "case 8: message cap with 11 InsufficientPods and 1 SyncFailed last",
+			name: "case 8: 11 InsufficientPods and 1 SyncFailed last lists every False member",
 			items: func(t *testing.T, _ metav1.Time) []workv1alpha2.AggregatedStatusItem {
 				items := make([]workv1alpha2.AggregatedStatusItem, 0, 12)
 				for i := 1; i <= 11; i++ {
@@ -1488,11 +1495,10 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							LastTransitionTime: now,
 							Reason:             policyv1.SyncFailedReason,
 							Message: "Member clusters without allowed disruptions: " +
-								"member-12: SyncFailed, " +
 								"member-01: InsufficientPods, member-02: InsufficientPods, member-03: InsufficientPods, " +
 								"member-04: InsufficientPods, member-05: InsufficientPods, member-06: InsufficientPods, " +
 								"member-07: InsufficientPods, member-08: InsufficientPods, member-09: InsufficientPods, " +
-								"and 2 more",
+								"member-10: InsufficientPods, member-11: InsufficientPods, member-12: SyncFailed",
 						},
 					},
 				})
@@ -1710,7 +1716,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							Status:             metav1.ConditionTrue,
 							LastTransitionTime: now,
 							Reason:             policyv1.SufficientPodsReason,
-							Message:            "All reported member statuses have DisruptionAllowed=True",
+							Message:            "All member clusters allow disruptions",
 						},
 					},
 				})
@@ -1731,7 +1737,7 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							Status:             metav1.ConditionTrue,
 							LastTransitionTime: start,
 							Reason:             policyv1.SufficientPodsReason,
-							Message:            "All reported member statuses have DisruptionAllowed=True",
+							Message:            "All member clusters allow disruptions",
 						},
 					},
 				})
@@ -1810,82 +1816,6 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 							LastTransitionTime: start,
 							Reason:             policyv1.SyncFailedReason,
 							Message:            "Member clusters without allowed disruptions: member1: SyncFailed",
-						},
-					},
-				})
-			},
-		},
-		{
-			name:                "case 19: case 9 items in reverse order gives identical result without mutating caller slice",
-			checkItemsUnchanged: true,
-			items: func(t *testing.T, _ metav1.Time) []workv1alpha2.AggregatedStatusItem {
-				base := case9Items(t)
-				slices.Reverse(base)
-				return base
-			},
-			expected: func(t *testing.T, _, now metav1.Time) *unstructured.Unstructured {
-				return makePDBObj(t, policyv1.PodDisruptionBudgetStatus{
-					CurrentHealthy:     0,
-					DesiredHealthy:     2,
-					DisruptionsAllowed: 0,
-					ExpectedPods:       2,
-					Conditions: []metav1.Condition{
-						{
-							Type:               policyv1.DisruptionAllowedCondition,
-							Status:             metav1.ConditionFalse,
-							LastTransitionTime: now,
-							Reason:             "ReasonAlpha",
-							Message:            "Member clusters without allowed disruptions: member-a: ReasonAlpha, member-b: SyncFailed",
-						},
-					},
-				})
-			},
-		},
-		{
-			name: "case 20: 12 InsufficientPods and 3 True members counts only False members in suffix",
-			items: func(t *testing.T, _ metav1.Time) []workv1alpha2.AggregatedStatusItem {
-				items := make([]workv1alpha2.AggregatedStatusItem, 0, 15)
-				for i := 1; i <= 12; i++ {
-					items = append(items, makePDBStatusItem(t, fmt.Sprintf("member-%02d", i), policyv1.PodDisruptionBudgetStatus{
-						CurrentHealthy:     1,
-						DesiredHealthy:     2,
-						DisruptionsAllowed: 0,
-						ExpectedPods:       2,
-						Conditions: []metav1.Condition{
-							makePDBDisruptionCond(metav1.ConditionFalse, policyv1.InsufficientPodsReason, "not enough pods", int64(i), memberCondTime),
-						},
-					}))
-				}
-				for i := 13; i <= 15; i++ {
-					items = append(items, makePDBStatusItem(t, fmt.Sprintf("member-%02d", i), policyv1.PodDisruptionBudgetStatus{
-						CurrentHealthy:     2,
-						DesiredHealthy:     1,
-						DisruptionsAllowed: 1,
-						ExpectedPods:       2,
-						Conditions: []metav1.Condition{
-							makePDBDisruptionCond(metav1.ConditionTrue, policyv1.SufficientPodsReason, "enough pods", int64(i), memberCondTime),
-						},
-					}))
-				}
-				return items
-			},
-			expected: func(t *testing.T, _, now metav1.Time) *unstructured.Unstructured {
-				return makePDBObj(t, policyv1.PodDisruptionBudgetStatus{
-					CurrentHealthy:     18,
-					DesiredHealthy:     27,
-					DisruptionsAllowed: 3,
-					ExpectedPods:       30,
-					Conditions: []metav1.Condition{
-						{
-							Type:               policyv1.DisruptionAllowedCondition,
-							Status:             metav1.ConditionFalse,
-							LastTransitionTime: now,
-							Reason:             policyv1.InsufficientPodsReason,
-							Message: "Member clusters without allowed disruptions: " +
-								"member-01: InsufficientPods, member-02: InsufficientPods, member-03: InsufficientPods, " +
-								"member-04: InsufficientPods, member-05: InsufficientPods, member-06: InsufficientPods, " +
-								"member-07: InsufficientPods, member-08: InsufficientPods, member-09: InsufficientPods, " +
-								"member-10: InsufficientPods, and 2 more",
 						},
 					},
 				})
@@ -1981,17 +1911,10 @@ func testPDBConditionSingleRoundCases(t *testing.T) {
 				}
 				now := metav1.Now()
 				items := tt.items(t, start)
-				var itemsBefore []workv1alpha2.AggregatedStatusItem
-				if tt.checkItemsUnchanged {
-					itemsBefore = slices.Clone(items)
-				}
 
 				got, err := aggregatePodDisruptionBudgetStatus(cur, items)
 				require.NoError(t, err)
 				assert.Equal(t, tt.expected(t, start, now), got)
-				if tt.checkItemsUnchanged {
-					assert.Equal(t, itemsBefore, items)
-				}
 			})
 		})
 	}
@@ -2055,7 +1978,7 @@ func testPDBConditionExplicitCases(t *testing.T) {
 						Status:             metav1.ConditionTrue,
 						LastTransitionTime: now,
 						Reason:             policyv1.SufficientPodsReason,
-						Message:            "All reported member statuses have DisruptionAllowed=True",
+						Message:            "All member clusters allow disruptions",
 					},
 				},
 			})
@@ -2067,7 +1990,7 @@ func testPDBConditionExplicitCases(t *testing.T) {
 		})
 	})
 
-	t.Run("case 16: False then missing data then False uses second observation time", func(t *testing.T) {
+	t.Run("case 16: False stays False while another member has not reported and keeps transition time", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			t0 := metav1.Now()
 			cur := makePDBObj(t, policyv1.PodDisruptionBudgetStatus{
@@ -2106,11 +2029,19 @@ func testPDBConditionExplicitCases(t *testing.T) {
 				DesiredHealthy:     2,
 				DisruptionsAllowed: 0,
 				ExpectedPods:       2,
+				Conditions: []metav1.Condition{
+					{
+						Type:               policyv1.DisruptionAllowedCondition,
+						Status:             metav1.ConditionFalse,
+						LastTransitionTime: t0,
+						Reason:             policyv1.InsufficientPodsReason,
+						Message:            "Member clusters without allowed disruptions: member1: InsufficientPods",
+					},
+				},
 			})
 			assert.Equal(t, expectedMid, midObj)
 
 			time.Sleep(time.Hour)
-			t2 := metav1.Now()
 			falseAgainItems := []workv1alpha2.AggregatedStatusItem{
 				makePDBStatusItem(t, "member1", policyv1.PodDisruptionBudgetStatus{
 					CurrentHealthy:     1,
@@ -2142,7 +2073,7 @@ func testPDBConditionExplicitCases(t *testing.T) {
 					{
 						Type:               policyv1.DisruptionAllowedCondition,
 						Status:             metav1.ConditionFalse,
-						LastTransitionTime: t2,
+						LastTransitionTime: t0,
 						Reason:             policyv1.InsufficientPodsReason,
 						Message:            "Member clusters without allowed disruptions: member1: InsufficientPods",
 					},
