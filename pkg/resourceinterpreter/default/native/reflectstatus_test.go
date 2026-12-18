@@ -85,6 +85,44 @@ func Test_reflectPodDisruptionBudgetStatus(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "PDB with conditions only collects DisruptionAllowed without observedGeneration",
+			object: func() *unstructured.Unstructured {
+				obj, _ := helper.ToUnstructured(&policyv1.PodDisruptionBudget{
+					TypeMeta: metav1.TypeMeta{
+						Kind:       "PodDisruptionBudget",
+						APIVersion: policyv1.SchemeGroupVersion.String(),
+					},
+					Status: policyv1.PodDisruptionBudgetStatus{
+						ObservedGeneration: 3,
+						Conditions: []metav1.Condition{
+							{Type: "Other", Status: metav1.ConditionTrue, Reason: "Other"},
+							{
+								Type:               policyv1.DisruptionAllowedCondition,
+								Status:             metav1.ConditionFalse,
+								Reason:             policyv1.SyncFailedReason,
+								Message:            "found no controllers for pod",
+								ObservedGeneration: 3,
+							},
+						},
+					},
+				})
+				return obj
+			}(),
+			want: func() *runtime.RawExtension {
+				raw, _ := helper.BuildStatusRawExtension(&policyv1.PodDisruptionBudgetStatus{
+					Conditions: []metav1.Condition{
+						{
+							Type:    policyv1.DisruptionAllowedCondition,
+							Status:  metav1.ConditionFalse,
+							Reason:  policyv1.SyncFailedReason,
+							Message: "found no controllers for pod",
+						},
+					},
+				})
+				return raw
+			}(),
+		},
+		{
 			name: "PDB without status",
 			object: &unstructured.Unstructured{
 				Object: map[string]any{

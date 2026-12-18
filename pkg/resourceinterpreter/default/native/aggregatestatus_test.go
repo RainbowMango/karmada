@@ -29,6 +29,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	workv1alpha2 "github.com/karmada-io/karmada/pkg/apis/work/v1alpha2"
@@ -1120,6 +1121,134 @@ func TestAggregatedPodDisruptionBudgetStatus(t *testing.T) {
 			assert.Equal(t, tt.expectedObj, actualObj)
 		})
 	}
+}
+
+func Test_aggregateDisruptionAllowedCondition(t *testing.T) {
+	sufficient := &metav1.Condition{Type: policyv1.DisruptionAllowedCondition, Status: metav1.ConditionTrue, Reason: policyv1.SufficientPodsReason}
+	insufficient := &metav1.Condition{Type: policyv1.DisruptionAllowedCondition, Status: metav1.ConditionFalse, Reason: policyv1.InsufficientPodsReason}
+	syncFailed := &metav1.Condition{Type: policyv1.DisruptionAllowedCondition, Status: metav1.ConditionFalse, Reason: policyv1.SyncFailedReason, Message: "no controller"}
+	unknownFalse := &metav1.Condition{Type: policyv1.DisruptionAllowedCondition, Status: metav1.ConditionFalse, Reason: "NewReason", Message: "new"}
+	unknownStatus := &metav1.Condition{Type: policyv1.DisruptionAllowedCondition, Status: metav1.ConditionUnknown, Reason: "Unknown"}
+
+	for _, tt := range []struct {
+		name             string
+		memberConditions map[string]*metav1.Condition
+		want             *metav1.Condition
+	}{
+		{
+			name:             "no clusters",
+			memberConditions: map[string]*metav1.Condition{},
+			want:             nil,
+		},
+		{
+			name:             "all clusters sufficient",
+			memberConditions: map[string]*metav1.Condition{"member1": sufficient, "member2": sufficient},
+			want:             sufficient,
+		},
+		{
+			name:             "any cluster sufficient wins over insufficient",
+			memberConditions: map[string]*metav1.Condition{"member1": insufficient, "member2": sufficient},
+			want:             sufficient,
+		},
+		{
+			name:             "all clusters insufficient",
+			memberConditions: map[string]*metav1.Condition{"member1": insufficient, "member2": insufficient},
+			want:             insufficient,
+		},
+		{
+			name:             "any cluster not reported hides sufficient",
+			memberConditions: map[string]*metav1.Condition{"member1": sufficient, "member2": nil},
+			want:             nil,
+		},
+		{
+			name:             "unknown status is treated as not reported",
+			memberConditions: map[string]*metav1.Condition{"member1": sufficient, "member2": unknownStatus},
+			want:             nil,
+		},
+		{
+			name:             "sync failed wins over sufficient and not reported",
+			memberConditions: map[string]*metav1.Condition{"member1": sufficient, "member2": syncFailed, "member3": nil},
+			want: &metav1.Condition{
+				Type:    policyv1.DisruptionAllowedCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  policyv1.SyncFailedReason,
+				Message: "cluster(member2): no controller",
+			},
+		},
+		{
+			name:             "multiple failures take the reason of the first cluster in name order",
+			memberConditions: map[string]*metav1.Condition{"member2": syncFailed, "member1": unknownFalse},
+			want: &metav1.Condition{
+				Type:    policyv1.DisruptionAllowedCondition,
+				Status:  metav1.ConditionFalse,
+				Reason:  "NewReason",
+				Message: "2 clusters failed, only the first one is shown: cluster(member1): new",
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, aggregateDisruptionAllowedCondition(tt.memberConditions))
+		})
+	}
+}
+
+func Test_aggregatePodDisruptionBudgetStatus_conditions(t *testing.T) {
+	transitionTime := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	newPDB := func(conditions ...metav1.Condition) *unstructured.Unstructured {
+		obj, _ := helper.ToUnstructured(&policyv1.PodDisruptionBudget{
+			TypeMeta: metav1.TypeMeta{Kind: "PodDisruptionBudget", APIVersion: policyv1.SchemeGroupVersion.String()},
+			Status:   policyv1.PodDisruptionBudgetStatus{Conditions: conditions},
+		})
+		return obj
+	}
+	memberStatus := func(status metav1.ConditionStatus, reason string) *runtime.RawExtension {
+		raw, _ := helper.BuildStatusRawExtension(policyv1.PodDisruptionBudgetStatus{
+			Conditions: []metav1.Condition{{Type: policyv1.DisruptionAllowedCondition, Status: status, Reason: reason, LastTransitionTime: metav1.Now()}},
+		})
+		return raw
+	}
+	aggregate := func(t *testing.T, cur *unstructured.Unstructured, items ...workv1alpha2.AggregatedStatusItem) []metav1.Condition {
+		got, err := aggregatePodDisruptionBudgetStatus(cur, items)
+		assert.NoError(t, err)
+		pdb := &policyv1.PodDisruptionBudget{}
+		assert.NoError(t, helper.ConvertToTypedObject(got, pdb))
+		return pdb.Status.Conditions
+	}
+	existing := metav1.Condition{
+		Type:               policyv1.DisruptionAllowedCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             policyv1.SufficientPodsReason,
+		LastTransitionTime: transitionTime,
+	}
+
+	t.Run("lastTransitionTime is kept when status does not change", func(t *testing.T) {
+		got := aggregate(t, newPDB(existing),
+			workv1alpha2.AggregatedStatusItem{ClusterName: "member1", Status: memberStatus(metav1.ConditionTrue, policyv1.SufficientPodsReason)},
+			workv1alpha2.AggregatedStatusItem{ClusterName: "member2", Status: memberStatus(metav1.ConditionFalse, policyv1.InsufficientPodsReason)},
+		)
+		assert.Len(t, got, 1)
+		assert.Equal(t, metav1.ConditionTrue, got[0].Status)
+		assert.Equal(t, policyv1.SufficientPodsReason, got[0].Reason)
+		assert.True(t, got[0].LastTransitionTime.Equal(&transitionTime))
+	})
+
+	t.Run("lastTransitionTime is updated when status flips", func(t *testing.T) {
+		got := aggregate(t, newPDB(existing),
+			workv1alpha2.AggregatedStatusItem{ClusterName: "member1", Status: memberStatus(metav1.ConditionFalse, policyv1.InsufficientPodsReason)},
+		)
+		assert.Len(t, got, 1)
+		assert.Equal(t, metav1.ConditionFalse, got[0].Status)
+		assert.Equal(t, policyv1.InsufficientPodsReason, got[0].Reason)
+		assert.True(t, got[0].LastTransitionTime.After(transitionTime.Time))
+	})
+
+	t.Run("condition is removed when a cluster has no status yet", func(t *testing.T) {
+		got := aggregate(t, newPDB(existing),
+			workv1alpha2.AggregatedStatusItem{ClusterName: "member1", Status: memberStatus(metav1.ConditionTrue, policyv1.SufficientPodsReason)},
+			workv1alpha2.AggregatedStatusItem{ClusterName: "member2"},
+		)
+		assert.Empty(t, got)
+	})
 }
 
 func Test_aggregateCronJobStatus(t *testing.T) {
